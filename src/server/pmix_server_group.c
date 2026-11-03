@@ -62,6 +62,14 @@
 #include "src/client/pmix_client_ops.h"
 #include "pmix_server_ops.h"
 
+/* PROTOTYPE: a bootstrap construct in which every member of the caller's
+ * faction calls, each naming the faction's full membership in procs. The
+ * server can then gather its local members of a faction into one up-call,
+ * as it does for an ordinary construct, rather than one per process. */
+#ifndef PMIX_GROUP_BOOTSTRAP_FACTION
+#define PMIX_GROUP_BOOTSTRAP_FACTION "pmix.grp.btfact"
+#endif
+
 
 /* DEFINE A LOCAL GROUP COLLECTIVE TRACKER AND SHIFTER */
 typedef struct {
@@ -99,6 +107,7 @@ typedef struct {
     uint32_t nlocal;        // number of local participants
     pmix_proc_t *listed;    // the participants the call that made the block
     size_t nlisted;         //    listed, when it listed them all - see get_tracker
+    bool faction;           // PROTOTYPE: a bootstrap faction gathered locally
 } grp_block_t;
 static void gbcon(grp_block_t *p)
 {
@@ -126,6 +135,7 @@ static void gbcon(grp_block_t *p)
     p->nlocal = 0;
     p->listed = NULL;
     p->nlisted = 0;
+    p->faction = false;
 }
 static void gbdes(grp_block_t *p)
 {
@@ -389,7 +399,7 @@ static void grp_member_joined(grp_block_t *blk, grp_trk_t *trk, pmix_peer_t *pee
  * being constructed. An "add members" or bootstrap call lists only some
  * of its participants, so a block one of them made is joined as before */
 static pmix_status_t get_tracker(char *grpid, int op, bool bootstrap, bool follower,
-                                 bool addmembers, const pmix_peer_t *peer,
+                                 bool addmembers, bool faction, const pmix_peer_t *peer,
                                  pmix_proc_t *procs, size_t nprocs,
                                  pmix_info_t *info, size_t ninfo,
                                  grp_block_t **block, grp_trk_t **tracker)
@@ -408,6 +418,13 @@ static pmix_status_t get_tracker(char *grpid, int op, bool bootstrap, bool follo
     // see if we already have a block for this ID
     PMIX_LIST_FOREACH(blk, &pmix_server_globals.grp_collectives, grp_block_t) {
         if (0 == strcmp(grpid, blk->id)) {
+            /* PROTOTYPE: each faction of a bootstrap gathers on a block of
+             * its own, so a faction call joins only the block of the
+             * faction it is a member of, and nothing else joins that */
+            if (faction != blk->faction ||
+                (faction && !pmix_server_grp_is_participant(peer, blk->listed, blk->nlisted))) {
+                continue;
+            }
             // we do - may this call join it?
             if (PMIX_GROUP_NONE != blk->grpop && op != blk->grpop) {
                 return PMIX_ERR_BAD_PARAM;
@@ -454,6 +471,7 @@ newblock:
         return PMIX_ERR_NOMEM;
     }
     blk->grpop = op;
+    blk->faction = faction;
     if (!follower && !bootstrap && !addmembers && NULL != procs && 0 < nprocs) {
         PMIX_PROC_CREATE(blk->listed, nprocs);
         if (NULL == blk->listed) {
@@ -2469,6 +2487,7 @@ pmix_status_t pmix_server_group(pmix_server_caddy_t *cd, pmix_buffer_t *buf,
     pmix_proc_t self;
     bool follower = false;
     bool addmembers = false;
+    bool faction = false;
     bool havenotterm = false;
     pmix_group_t *grp = NULL;
     uint32_t tmo = 0;
@@ -2657,6 +2676,9 @@ pmix_status_t pmix_server_group(pmix_server_caddy_t *cd, pmix_buffer_t *buf,
         } else if (PMIX_CHECK_KEY(&info[n], PMIX_GROUP_ADD_MEMBERS)) {
             addmembers = true;
 
+        } else if (PMIX_CHECK_KEY(&info[n], PMIX_GROUP_BOOTSTRAP_FACTION)) {
+            faction = PMIX_INFO_TRUE(&info[n]);
+
         } else if (PMIX_CHECK_KEY(&info[n], PMIX_GROUP_NOTIFY_TERMINATION)) {
             havenotterm = true;
 
@@ -2672,6 +2694,18 @@ pmix_status_t pmix_server_group(pmix_server_caddy_t *cd, pmix_buffer_t *buf,
                 goto error;
             }
         }
+    }
+
+    /* PROTOTYPE: a faction member of a bootstrap construct names its whole
+     * faction, so it is gathered locally like an ordinary construct over
+     * that faction. The BOOTSTRAP directive still travels to the host in
+     * the aggregated info, which is where the host learns of the other
+     * factions. */
+    if (faction && bootstrap && !follower && !addmembers &&
+        PMIX_GROUP_CONSTRUCT == op) {
+        bootstrap = false;
+    } else {
+        faction = false;
     }
 
     /* A construct of an ID this server holds a group for is refused before
@@ -2753,7 +2787,7 @@ pmix_status_t pmix_server_group(pmix_server_caddy_t *cd, pmix_buffer_t *buf,
     }
 
     /* find/create the local tracker for this operation */
-    rc = get_tracker(grpid, op, bootstrap, follower, addmembers, peer, procs, nprocs,
+    rc = get_tracker(grpid, op, bootstrap, follower, addmembers, faction, peer, procs, nprocs,
                      info, ninfo, &blk, &trk);
     if (PMIX_SUCCESS != rc) {
         /* it takes our arrays only on success, so everything we unpacked
