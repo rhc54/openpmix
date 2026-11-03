@@ -1038,15 +1038,22 @@ pmix_status_t pmix_hash_remove_data(pmix_hash_table_t *table,
 /**
  * Find data for a given key in a given pmix_list_t.
  */
+/* Most lookups name one or two qualifiers - a group's context ID, a
+ * session or node - so their key indices are resolved into this many
+ * slots on the stack, and only a longer list pays for an allocation. */
+#define PMIX_HASH_LOOKUP_NQUALS 8
+
 static pmix_dstor_t *lookup_keyval(pmix_proc_data_t *proc_data, uint32_t kid,
                                    pmix_info_t *qualifiers, size_t nquals,
                                    pmix_keyindex_t *kidx)
 {
-    pmix_dstor_t *d;
+    pmix_dstor_t *d, *found = NULL;
     pmix_data_array_t *darray;
     pmix_qual_t *qarray;
     pmix_regattr_input_t *p;
-    size_t m, numquals = 0, nq, nfound;
+    size_t m, numquals = 0, nq, nfound, nqidx = 0;
+    uint32_t qstack[PMIX_HASH_LOOKUP_NQUALS], *qidx = qstack;
+    pmix_info_t *qstackinfo[PMIX_HASH_LOOKUP_NQUALS], **qinfo = qstackinfo;
     int n, nseen = 0, occupancy;
     pmix_keyindex_t *const keyindex = get_keyindex_ptr(kidx);
 
@@ -1057,6 +1064,44 @@ static pmix_dstor_t *lookup_keyval(pmix_proc_data_t *proc_data, uint32_t kid,
             if (PMIX_INFO_IS_QUALIFIER(&qualifiers[m])) {
                 ++numquals;
             }
+        }
+    }
+
+    /* Resolve each qualifier's key once, here, rather than once for
+     * every stored entry of this key the scan below reaches. A proc
+     * holds one entry of a qualified key for every value it was ever
+     * given under it - one per group it has joined, for the group-info
+     * a construct leaves behind, and those outlive the group - and the
+     * lookup by name costs a string hash. Resolving inside the scan
+     * made it the larger part of every qualified store and fetch, which
+     * then slowed with each group the proc had been in.
+     *
+     * A qualifier key we have never registered cannot match anything
+     * already stored, so look without registering - see the note in
+     * pmix_hash_fetch - and answer at once: the scan could only have
+     * reached the same answer. */
+    if (0 < numquals) {
+        if (PMIX_HASH_LOOKUP_NQUALS < numquals) {
+            qidx = (uint32_t *) malloc(numquals * sizeof(uint32_t));
+            qinfo = (pmix_info_t **) malloc(numquals * sizeof(pmix_info_t *));
+            if (NULL == qidx || NULL == qinfo) {
+                found = NULL;
+                goto done;
+            }
+        }
+        for (m=0; m < nquals; m++) {
+            if (!PMIX_INFO_IS_QUALIFIER(&qualifiers[m])) {
+                continue;
+            }
+            p = pmix_hash_find_key(UINT32_MAX, qualifiers[m].key, keyindex);
+            if (NULL == p) {
+                /* we don't know this key */
+                found = NULL;
+                goto done;
+            }
+            qidx[nqidx] = p->index;
+            qinfo[nqidx] = &qualifiers[m];
+            ++nqidx;
         }
     }
 
@@ -1074,59 +1119,57 @@ static pmix_dstor_t *lookup_keyval(pmix_proc_data_t *proc_data, uint32_t kid,
             continue;
         }
         ++nseen;
-        if (kid == d->index) {
-            if (0 < numquals) {
-                if (UINT32_MAX == d->qualindex) {
-                    continue;
-                }
-                darray = (pmix_data_array_t*)pmix_pointer_array_get_item(proc_data->quals, d->qualindex);
-                if (NULL == darray) {
-                    continue;
-                }
-                qarray = (pmix_qual_t*)darray->array;
-                nfound = 0;
-                /* check the qualifiers */
-                for (m=0; m < nquals; m++) {
-                    /* if this isn't marked as a qualifier, skip it */
-                    if (!PMIX_INFO_IS_QUALIFIER(&qualifiers[m])) {
-                        continue;
+        if (kid != d->index) {
+            continue;
+        }
+        if (0 == numquals) {
+            /* if the stored key is also "unqualified",
+             * then return it */
+            if (UINT32_MAX == d->qualindex) {
+                found = d;
+                break;
+            }
+            continue;
+        }
+        if (UINT32_MAX == d->qualindex) {
+            continue;
+        }
+        darray = (pmix_data_array_t*)pmix_pointer_array_get_item(proc_data->quals, d->qualindex);
+        if (NULL == darray) {
+            continue;
+        }
+        qarray = (pmix_qual_t*)darray->array;
+        nfound = 0;
+        /* check the qualifiers */
+        for (m=0; m < nqidx; m++) {
+            for (nq=0; nq < darray->size; nq++) {
+                /* see if the keys match */
+                if (qarray[nq].index == qidx[m]) {
+                    /* if the values don't match, then we reject
+                     * this entry */
+                    if (PMIX_EQUAL == PMIx_Value_compare(&qinfo[m]->value, qarray[nq].value)) {
+                        /* match! */
+                        ++nfound;
+                        break;
                     }
-                    /* a qualifier key we have never registered cannot
-                     * match anything already stored, so look without
-                     * registering - see the note in pmix_hash_fetch */
-                    p = pmix_hash_find_key(UINT32_MAX, qualifiers[m].key, keyindex);
-                    if (NULL == p) {
-                        /* we don't know this key */
-                        return NULL;
-                    }
-                    for (nq=0; nq < darray->size; nq++) {
-                        /* see if the keys match */
-                        if (qarray[nq].index == p->index) {
-                            /* if the values don't match, then we reject
-                             * this entry */
-                            if (PMIX_EQUAL == PMIx_Value_compare(&qualifiers[m].value, qarray[nq].value)) {
-                                /* match! */
-                                ++nfound;
-                                break;
-                            }
-                        }
-                    }
-                }
-                /* did we get a complete match? */
-                if (nfound == numquals) {
-                    return d;
-                }
-            } else {
-                /* if the stored key is also "unqualified",
-                 * then return it */
-                if (UINT32_MAX == d->qualindex) {
-                    return d;
                 }
             }
         }
+        /* did we get a complete match? */
+        if (nfound == numquals) {
+            found = d;
+            break;
+        }
     }
 
-    return NULL;
+done:
+    if (qstack != qidx) {
+        free(qidx);
+    }
+    if (qstackinfo != qinfo) {
+        free(qinfo);
+    }
+    return found;
 }
 
 /**

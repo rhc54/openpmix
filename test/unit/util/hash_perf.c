@@ -52,6 +52,8 @@
  *   PMIX_PERF_NRANKS  ranks in the table        (default 64)
  *   PMIX_PERF_KEYS    keys stored per rank      (default 8)
  *   PMIX_PERF_ITERS   fetches per measurement   (default 20000)
+ *   PMIX_PERF_GROUPS  groups whose qualified    (default 64)
+ *                     group-info is stored
  *
  * Exit 0 if all correctness checks pass, 1 otherwise.
  */
@@ -82,6 +84,7 @@ static int nfail = 0;
 static int nranks = 64;
 static int nkeys = 8;
 static int niters = 20000;
+static int ngroups = 64;
 
 static void report(const char *name, int passed)
 {
@@ -288,6 +291,200 @@ static void measure(const char *label, pmix_hash_table_t *t, pmix_rank_t rank, c
     report(label, 0 == bad);
 }
 
+/* Store a size_t under "key" for "rank", qualified by every entry of
+ * quals - what a group construct leaves behind for each member, with
+ * the group's context ID as the qualifier. */
+static pmix_status_t store_qualified(pmix_hash_table_t *t, pmix_rank_t rank, const char *key,
+                                     size_t val, pmix_info_t *quals, size_t nquals)
+{
+    pmix_kval_t *kv;
+    pmix_status_t rc;
+
+    PMIX_KVAL_NEW(kv, key);
+    if (NULL == kv) {
+        return PMIX_ERR_NOMEM;
+    }
+    memset(kv->value, 0, sizeof(pmix_value_t));
+    kv->value->type = PMIX_SIZE;
+    kv->value->data.size = val;
+    rc = pmix_hash_store(t, rank, kv, quals, nquals, NULL);
+    PMIX_RELEASE(kv);
+    return rc;
+}
+
+/* Fetch it back. Returns the status, and in *val the value a hit
+ * carried - a qualified fetch hands back the value followed by the
+ * qualifiers it matched, as a data array. */
+static pmix_status_t fetch_qualified(pmix_hash_table_t *t, pmix_rank_t rank, const char *key,
+                                     pmix_info_t *quals, size_t nquals, size_t *val)
+{
+    pmix_list_t kvs;
+    pmix_kval_t *kv;
+    pmix_info_t *iptr;
+    pmix_status_t rc;
+
+    *val = SIZE_MAX;
+    PMIX_CONSTRUCT(&kvs, pmix_list_t);
+    rc = pmix_hash_fetch(t, rank, key, quals, nquals, &kvs, NULL);
+    if (PMIX_SUCCESS == rc) {
+        kv = (pmix_kval_t *) pmix_list_get_first(&kvs);
+        if (NULL == kv || NULL == kv->value || PMIX_DATA_ARRAY != kv->value->type ||
+            NULL == kv->value->data.darray || PMIX_INFO != kv->value->data.darray->type ||
+            0 == kv->value->data.darray->size) {
+            rc = PMIX_ERR_TYPE_MISMATCH;
+        } else {
+            iptr = (pmix_info_t *) kv->value->data.darray->array;
+            if (PMIX_SIZE != iptr[0].value.type) {
+                rc = PMIX_ERR_TYPE_MISMATCH;
+            } else {
+                *val = iptr[0].value.data.size;
+            }
+        }
+    }
+    drain_list(&kvs);
+    PMIX_DESTRUCT(&kvs);
+    return rc;
+}
+
+static void load_ctxid(pmix_info_t *q, size_t ctxid)
+{
+    PMIX_INFO_LOAD(q, PMIX_GROUP_CONTEXT_ID, &ctxid, PMIX_SIZE);
+    PMIX_INFO_SET_QUALIFIER(q);
+}
+
+/* The shape a process that keeps joining groups builds up. Every group
+ * construct stores each member's posted group-info qualified by the
+ * group's context ID, and those values outlive the group: MPI reads a
+ * peer's PMIX_GROUP_LOCAL_CID by context ID for as long as the
+ * communicator lives, which is after the group is gone. So a proc
+ * accumulates one entry per group per key, and every qualified store
+ * and fetch of that key walks them all.
+ *
+ * Asserted: every group's value comes back for every rank, under its
+ * own context ID and no other; a context ID never stored misses; so
+ * does a qualifier key never registered, and a qualifier list longer
+ * than the lookup resolves on its stack. Timed, not asserted: the cost
+ * of one group's stores and fetches when the table is fresh and when it
+ * holds ngroups of them - the growth between the two is what a long
+ * run of connects pays. */
+static void group_info_accumulation(void)
+{
+    pmix_hash_table_t *t;
+    pmix_info_t q, many[10];
+    pmix_status_t rc;
+    size_t val;
+    double t0, tstore_first = 0, tfetch_first = 0, tstore_last = 0, tfetch_last = 0;
+    int g, r, n, bad = 0, nwrong = 0, quarter;
+    const size_t base = 4000000000UL;
+    char qkey[PMIX_MAX_KEYLEN + 1];
+
+    fprintf(stdout, "\n=== qualified group-info accumulation ===\n");
+    fprintf(stdout, "  nranks=%d groups=%d\n\n", nranks, ngroups);
+
+    t = PMIX_NEW(pmix_hash_table_t, NULL);
+    if (NULL == t) {
+        report("accumulation: table allocation", 0);
+        return;
+    }
+    pmix_hash_table_init(t, 256);
+    quarter = (4 <= ngroups) ? ngroups / 4 : 1;
+
+    for (g = 0; g < ngroups; g++) {
+        t0 = now_usec();
+        for (r = 0; r < nranks; r++) {
+            load_ctxid(&q, base - (size_t) g);
+            rc = store_qualified(t, (pmix_rank_t) r, PMIX_GROUP_LOCAL_CID, (size_t) g, &q, 1);
+            PMIX_INFO_DESTRUCT(&q);
+            if (PMIX_SUCCESS != rc) {
+                bad++;
+            }
+        }
+        if (g < quarter) {
+            tstore_first += now_usec() - t0;
+        } else if (g >= ngroups - quarter) {
+            tstore_last += now_usec() - t0;
+        }
+
+        t0 = now_usec();
+        for (r = 0; r < nranks; r++) {
+            load_ctxid(&q, base - (size_t) g);
+            rc = fetch_qualified(t, (pmix_rank_t) r, PMIX_GROUP_LOCAL_CID, &q, 1, &val);
+            PMIX_INFO_DESTRUCT(&q);
+            if (PMIX_SUCCESS != rc || (size_t) g != val) {
+                nwrong++;
+            }
+        }
+        if (g < quarter) {
+            tfetch_first += now_usec() - t0;
+        } else if (g >= ngroups - quarter) {
+            tfetch_last += now_usec() - t0;
+        }
+    }
+    report("accumulation: every group's value stored", 0 == bad);
+    report("accumulation: every group's value fetched back as stored", 0 == nwrong);
+
+    /* the early groups must still answer once the later ones are in */
+    nwrong = 0;
+    for (g = 0; g < ngroups; g++) {
+        for (r = 0; r < nranks; r += (1 < nranks) ? nranks - 1 : 1) {
+            load_ctxid(&q, base - (size_t) g);
+            rc = fetch_qualified(t, (pmix_rank_t) r, PMIX_GROUP_LOCAL_CID, &q, 1, &val);
+            PMIX_INFO_DESTRUCT(&q);
+            if (PMIX_SUCCESS != rc || (size_t) g != val) {
+                nwrong++;
+            }
+        }
+    }
+    report("accumulation: earlier groups still return their own value", 0 == nwrong);
+
+    load_ctxid(&q, base + 1);
+    rc = fetch_qualified(t, 0, PMIX_GROUP_LOCAL_CID, &q, 1, &val);
+    PMIX_INFO_DESTRUCT(&q);
+    report("accumulation: a context ID never stored misses", PMIX_ERR_NOT_FOUND == rc);
+
+    /* a qualifier key nobody registered cannot match a stored entry */
+    {
+        size_t one = 1;
+        PMIX_INFO_LOAD(&q, "unit.perf.qualifier.never.registered", &one, PMIX_SIZE);
+        PMIX_INFO_SET_QUALIFIER(&q);
+        rc = fetch_qualified(t, 0, PMIX_GROUP_LOCAL_CID, &q, 1, &val);
+        PMIX_INFO_DESTRUCT(&q);
+        report("accumulation: an unregistered qualifier key misses", PMIX_ERR_NOT_FOUND == rc);
+    }
+
+    /* More qualifiers than the lookup resolves on its stack. All ten
+     * must match for a hit, and one that differs must miss. */
+    for (n = 0; n < 10; n++) {
+        size_t v = (size_t) n;
+        snprintf(qkey, sizeof(qkey), "unit.perf.qual.%d", n);
+        PMIX_INFO_LOAD(&many[n], qkey, &v, PMIX_SIZE);
+        PMIX_INFO_SET_QUALIFIER(&many[n]);
+    }
+    rc = store_qualified(t, 0, PMIX_GROUP_LOCAL_CID, 77, many, 10);
+    report("accumulation: a value with ten qualifiers is stored", PMIX_SUCCESS == rc);
+    rc = fetch_qualified(t, 0, PMIX_GROUP_LOCAL_CID, many, 10, &val);
+    report("accumulation: all ten qualifiers find it", PMIX_SUCCESS == rc && 77 == val);
+    {
+        size_t v = 99;
+        PMIX_INFO_DESTRUCT(&many[9]);
+        PMIX_INFO_LOAD(&many[9], "unit.perf.qual.9", &v, PMIX_SIZE);
+        PMIX_INFO_SET_QUALIFIER(&many[9]);
+    }
+    rc = fetch_qualified(t, 0, PMIX_GROUP_LOCAL_CID, many, 10, &val);
+    report("accumulation: one of ten that differs misses", PMIX_ERR_NOT_FOUND == rc);
+    for (n = 0; n < 10; n++) {
+        PMIX_INFO_DESTRUCT(&many[n]);
+    }
+
+    fprintf(stdout, "  first %d groups: store %8.1f us/group  fetch %8.1f us/group\n",
+            quarter, tstore_first / quarter, tfetch_first / quarter);
+    fprintf(stdout, "  last  %d groups: store %8.1f us/group  fetch %8.1f us/group\n",
+            quarter, tstore_last / quarter, tfetch_last / quarter);
+
+    pmix_hash_remove_data(t, PMIX_RANK_WILDCARD, NULL, NULL);
+    PMIX_RELEASE(t);
+}
+
 int main(int argc, char **argv)
 {
     pmix_status_t rc;
@@ -303,6 +500,7 @@ int main(int argc, char **argv)
     envint("PMIX_PERF_NRANKS", &nranks);
     envint("PMIX_PERF_KEYS", &nkeys);
     envint("PMIX_PERF_ITERS", &niters);
+    envint("PMIX_PERF_GROUPS", &ngroups);
 
     rc = PMIx_server_init(&mymodule, NULL, 0);
     if (PMIX_SUCCESS != rc) {
@@ -491,6 +689,8 @@ int main(int argc, char **argv)
      * the elements, so without this the stored values leak. */
     pmix_hash_remove_data(t, PMIX_RANK_WILDCARD, NULL, NULL);
     PMIX_RELEASE(t);
+
+    group_info_accumulation();
 
     fprintf(stdout, "\nResults: %d passed, %d failed\n\n", npass, nfail);
 
