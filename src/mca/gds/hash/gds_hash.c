@@ -2379,3 +2379,19 @@ static pmix_status_t recv_modex_complete(pmix_buffer_t *buff)
     /* nothing to do. */
     return PMIX_SUCCESS;
 }
+
+/* EXPERIMENT - see pmix_hash.h */
+size_t pmix_gds_hash_purge_ctxid(size_t ctxid)
+{
+    pmix_job_t *trk;
+    pmix_value_t v;
+    size_t cnt = 0;
+
+    PMIX_VALUE_LOAD(&v, &ctxid, PMIX_SIZE);
+    PMIX_LIST_FOREACH (trk, &pmix_mca_gds_hash_component.myjobs, pmix_job_t) {
+        cnt += pmix_hash_remove_qualified(&trk->internal, PMIX_GROUP_CONTEXT_ID, &v);
+        cnt += pmix_hash_remove_qualified(&trk->remote, PMIX_GROUP_CONTEXT_ID, &v);
+        cnt += pmix_hash_remove_qualified(&trk->local, PMIX_GROUP_CONTEXT_ID, &v);
+    }
+    return cnt;
+}

@@ -918,6 +918,58 @@ pmix_status_t pmix_hash_fetch_lowest_rank(pmix_hash_table_t *table,
     return pmix_hash_fetch(table, (pmix_rank_t) best, key, qualifiers, nquals, kvals, kidx);
 }
 
+size_t pmix_hash_remove_qualified(pmix_hash_table_t *table, const char *qkey,
+                                  pmix_value_t *qval)
+{
+    pmix_proc_data_t *proc_data;
+    pmix_dstor_t *d;
+    pmix_data_array_t *darray;
+    pmix_qual_t *qarray;
+    pmix_regattr_input_t *p;
+    uint32_t id;
+    char *node;
+    size_t nq, cnt = 0;
+    int n, rc;
+    pmix_tma_t *const tma = pmix_obj_get_tma(&table->super);
+
+    p = pmix_hash_find_key(UINT32_MAX, qkey, NULL);
+    if (NULL == p) {
+        return 0;
+    }
+    rc = pmix_hash_table_get_first_key_uint32(table, &id, (void **) &proc_data, (void **) &node);
+    while (PMIX_SUCCESS == rc) {
+        for (n = 0; NULL != proc_data && n < proc_data->data->size; n++) {
+            d = (pmix_dstor_t *) pmix_pointer_array_get_item(proc_data->data, n);
+            if (NULL == d || UINT32_MAX == d->qualindex) {
+                continue;
+            }
+            darray = (pmix_data_array_t *) pmix_pointer_array_get_item(proc_data->quals,
+                                                                       d->qualindex);
+            if (NULL == darray) {
+                continue;
+            }
+            qarray = (pmix_qual_t *) darray->array;
+            for (nq = 0; nq < darray->size; nq++) {
+                if (qarray[nq].index == p->index &&
+                    PMIX_EQUAL == PMIx_Value_compare(qval, qarray[nq].value)) {
+                    if (NULL != d->value) {
+                        pmix_bfrops_base_tma_value_release(&d->value, tma);
+                    }
+                    erase_qualifiers(proc_data, d->qualindex);
+                    key_drop(d->index, tma);
+                    pmix_tma_free(tma, d);
+                    pmix_pointer_array_set_item(proc_data->data, n, NULL);
+                    ++cnt;
+                    break;
+                }
+            }
+        }
+        rc = pmix_hash_table_get_next_key_uint32(table, &id, (void **) &proc_data, node,
+                                                 (void **) &node);
+    }
+    return cnt;
+}
+
 pmix_status_t pmix_hash_remove_data(pmix_hash_table_t *table,
                                     pmix_rank_t rank, const char *key,
                                     pmix_keyindex_t *kidx)

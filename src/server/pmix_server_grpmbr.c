@@ -44,6 +44,7 @@
 #include "src/util/pmix_show_help.h"
 
 #include "pmix_server_ops.h"
+#include "src/util/pmix_hash.h"
 
 static pmix_list_t groups;
 static bool initialized = false;
@@ -230,6 +231,11 @@ void pmix_server_grp_drop(const char *grpid)
 
     grp = pmix_server_grp_find(grpid);
     if (NULL != grp) {
+        /* EXPERIMENT: what the construct left qualified by the group's
+         * context ID goes with the group */
+        if (SIZE_MAX != grp->ctxid) {
+            (void) pmix_gds_hash_purge_ctxid(grp->ctxid);
+        }
         pmix_list_remove_item(&groups, &grp->super);
         PMIX_RELEASE(grp);
     }

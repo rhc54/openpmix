@@ -89,6 +89,15 @@ PMIX_EXPORT pmix_status_t pmix_hash_fetch_lowest_rank(pmix_hash_table_t *table,
  * ranks in the table. Combining key=NULL with rank=PMIX_RANK_WILDCARD
  * will therefore result in removal of all data from the
  * table */
+/* EXPERIMENT: remove every value carrying the qualifier qkey == qval
+ * from every rank in the table. Returns how many were removed. */
+PMIX_EXPORT size_t pmix_hash_remove_qualified(pmix_hash_table_t *table, const char *qkey,
+                                              pmix_value_t *qval);
+
+/* EXPERIMENT: drop everything qualified by this group context ID from
+ * every job table gds/hash holds (src/mca/gds/hash/gds_hash.c) */
+PMIX_EXPORT size_t pmix_gds_hash_purge_ctxid(size_t ctxid);
+
 PMIX_EXPORT pmix_status_t pmix_hash_remove_data(pmix_hash_table_t *table,
                                                 pmix_rank_t rank,
                                                 const char *key,

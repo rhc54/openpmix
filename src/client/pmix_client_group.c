@@ -64,6 +64,10 @@
 
 #include "src/server/pmix_server_ops.h"
 #include "src/client/pmix_client_ops.h"
+#include "src/util/pmix_hash.h"
+
+/* EXPERIMENT - defined beside destruct_cbfunc */
+static void xp_remember(const char *grpid, size_t ctxid);
 
 /* define a tracking object for group operations */
 typedef struct {
@@ -2281,6 +2285,9 @@ report:
      * group was built while nothing here knew about it, with the same
      * PMIX_ERR_NOT_FOUND waiting for it later. */
     if (PMIX_SUCCESS == ret && NULL != members) {
+        if (SIZE_MAX != ctxid) {
+            xp_remember(cb->grpid, ctxid);   /* EXPERIMENT */
+        }
         rc = add_group(cb->grpid, ctxid, cb->notterm, members, nmembers);
         if (PMIX_UNLIKELY(PMIX_SUCCESS != rc)) {
             PMIX_ERROR_LOG(rc);
@@ -2386,11 +2393,61 @@ static void join_cbfunc(struct pmix_peer_t *pr, pmix_ptl_hdr_t *hdr,
     op_cbfunc_rel(ret, cb);
 }
 
+/* EXPERIMENT: the context ID each group we constructed was given, so a
+ * destruct can drop what the construct left qualified by it. Our server
+ * may hold the group's record rather than us (add_group), so keep it
+ * here. Progress thread only. */
+typedef struct {
+    pmix_list_item_t super;
+    char *grpid;
+    size_t ctxid;
+} xp_ctxid_t;
+static void xpcon(xp_ctxid_t *p) { p->grpid = NULL; p->ctxid = SIZE_MAX; }
+static void xpdes(xp_ctxid_t *p) { free(p->grpid); }
+static PMIX_CLASS_INSTANCE(xp_ctxid_t, pmix_list_item_t, xpcon, xpdes);
+static pmix_list_t xp_ctxids = PMIX_LIST_STATIC_INIT(xp_ctxids);
+
+static void xp_remember(const char *grpid, size_t ctxid)
+{
+    xp_ctxid_t *x;
+
+    /* both completion paths may report the same construct, and a name
+     * is reused once its group is gone - one record per name */
+    PMIX_LIST_FOREACH (x, &xp_ctxids, xp_ctxid_t) {
+        if (NULL != grpid && 0 == strcmp(grpid, x->grpid)) {
+            x->ctxid = ctxid;
+            return;
+        }
+    }
+    x = PMIX_NEW(xp_ctxid_t);
+    if (NULL == x || NULL == grpid) {
+        PMIX_RELEASE(x);
+        return;
+    }
+    x->grpid = strdup(grpid);
+    x->ctxid = ctxid;
+    pmix_list_append(&xp_ctxids, &x->super);
+}
+
+static void xp_purge(const char *grpid)
+{
+    xp_ctxid_t *x;
+    PMIX_LIST_FOREACH (x, &xp_ctxids, xp_ctxid_t) {
+        if (NULL != grpid && 0 == strcmp(grpid, x->grpid)) {
+            (void) pmix_gds_hash_purge_ctxid(x->ctxid);
+            pmix_list_remove_item(&xp_ctxids, &x->super);
+            PMIX_RELEASE(x);
+            return;
+        }
+    }
+}
+
 static void destruct_cbfunc(struct pmix_peer_t *pr,
                             pmix_ptl_hdr_t *hdr,
                             pmix_buffer_t *buf,
                             void *cbdata)
 {
+    xp_purge(((pmix_group_tracker_t *) cbdata)->grpid);
     pmix_group_tracker_t *cb = (pmix_group_tracker_t *) cbdata;
     pmix_status_t rc;
     pmix_status_t ret;
@@ -2503,6 +2560,9 @@ static void info_cbfunc(pmix_status_t status, pmix_info_t *info, size_t ninfo, v
         }
     }
     if (NULL != members && NULL != grpid) {
+        if (SIZE_MAX != ctxid) {
+            xp_remember(grpid, ctxid);   /* EXPERIMENT */
+        }
         rc = add_group(grpid, ctxid, cb->notterm, members, nmembers);
         if (PMIX_UNLIKELY(PMIX_SUCCESS != rc)) {
             /* the group is formed either way; failing to record it here is
