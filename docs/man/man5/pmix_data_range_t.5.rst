@@ -83,6 +83,8 @@ processes of the event's source job. Defined values include:
    * - `PMIX_RANGE_CUSTOM`
      - 6
      - The range is explicitly specified in an accompanying :ref:`pmix_info_t <man5-pmix_info_t>` structure.
+       The ``PMIX_EVENT_CUSTOM_RANGE`` attribute names the processes in it, for
+       published data as well as for an event.
    * - `PMIX_RANGE_PROC_LOCAL`
      - 7
      - The range is restricted to the local process only.

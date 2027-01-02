@@ -111,6 +111,12 @@ environment; where supported, they are optional for host environments.
   processes may access the published data (e.g., ``PMIX_RANGE_SESSION``,
   ``PMIX_RANGE_NAMESPACE``, ``PMIX_RANGE_GLOBAL``). Only processes that meet the
   constraint are allowed to access it. Defaults to ``PMIX_RANGE_SESSION``.
+* ``PMIX_EVENT_CUSTOM_RANGE`` (pmix_data_array_t*) |mdash| array of
+  :ref:`pmix_proc_t(5) <man5-pmix_proc_t>` naming the processes that may access
+  the published data when ``PMIX_RANGE`` is ``PMIX_RANGE_CUSTOM``. A rank of
+  ``PMIX_RANK_WILDCARD`` names every process in the namespace. This is the same
+  attribute that names the targets of an event in
+  :ref:`PMIx_Notify_event(3) <man3-PMIx_Notify_event>`.
 * ``PMIX_PERSISTENCE`` (pmix_persistence_t) |mdash| declare how long the
   datastore is to retain the data (e.g., ``PMIX_PERSIST_FIRST_READ``,
   ``PMIX_PERSIST_PROC``, ``PMIX_PERSIST_APP``, ``PMIX_PERSIST_NSPACE``,

@@ -103,6 +103,10 @@ environment; where supported, they are optional for host environments.
   be removed (e.g., ``PMIX_RANGE_SESSION``, ``PMIX_RANGE_NAMESPACE``,
   ``PMIX_RANGE_GLOBAL``). Must match the range under which the data was
   published. Defaults to ``PMIX_RANGE_SESSION``.
+* ``PMIX_EVENT_CUSTOM_RANGE`` (pmix_data_array_t*) |mdash| array of
+  :ref:`pmix_proc_t(5) <man5-pmix_proc_t>` naming the processes the data was
+  published for, when ``PMIX_RANGE`` is ``PMIX_RANGE_CUSTOM``. Must name the same
+  processes as when the data was published.
 * ``PMIX_TIMEOUT`` (int) |mdash| maximum time, in seconds, for the operation to
   complete before returning an error (0 => infinite).
 
